@@ -19,6 +19,7 @@ Evaluation order: 5a -> 4 -> 2 -> 1 -> 5b -> 3 -> Other (MECE by construction).
 from __future__ import annotations
 
 from collections import Counter
+from copy import deepcopy
 
 from benchmarks.tau2_bench_lite import RetailEnv, WRITE_TOOLS, load_fresh_db
 
@@ -35,14 +36,41 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     fresh_db = fresh_db or load_fresh_db()
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
-    # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
-    # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
-    # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
-    # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+    if rec["status"] == "error" or rec.get("termination_reason") in {"infra_error", "max_turns"}:
+        return FAILURE_BUCKETS[4], f"status={rec['status']}, termination_reason={rec.get('termination_reason')}"
+    drift = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if drift:
+        return FAILURE_BUCKETS[3], drift
+    if audit.has_uncertainty(rec, rules):
+        return FAILURE_BUCKETS[3], "user uncertainty: " + "; ".join(
+            txt for txt in audit.user_messages(rec) if any(marker in txt.lower() for marker in rules["uncertainty_markers"]))
+
+    for i, (call, result) in enumerate(calls):
+        if call["name"] in WRITE_TOOLS and result.startswith("Error:"):
+            recovered = any(later["name"] == call["name"] and not output.startswith("Error")
+                            for later, output in calls[i + 1:])
+            if not recovered:
+                return FAILURE_BUCKETS[1], f"unrecovered {call['name']} ({call['id']}): {result}"
+
+    env = RetailEnv(db=deepcopy(fresh_db))
+    for call in good_writes:
+        violations = check_action(env.db, call["name"], call["arguments"])
+        if violations:
+            return FAILURE_BUCKETS[0], (f"{call['name']} ({call['id']}) on {call['arguments'].get('order_id')} "
+                                       f"violates {','.join(violations)} before replay")
+        env.call(call["name"], call["arguments"])
+
+    if not good_writes and any(m["role"] == "tool" and TRUNC in m.get("content", "") for m in rec["messages"]):
+        return FAILURE_BUCKETS[4], "tool result contains [truncated by harness]; no successful write"
+    golden = task["golden_actions"]
+    if len(good_writes) < len(golden):
+        return FAILURE_BUCKETS[2], f"only {len(good_writes)} successful writes, golden requires {len(golden)}"
+    expected_orders = {a["arguments"].get("order_id") for a in golden}
+    for call in good_writes:
+        if call["arguments"].get("order_id") not in expected_orders:
+            return FAILURE_BUCKETS[2], (f"write {call['id']} targets {call['arguments'].get('order_id')}; "
+                                       f"golden orders={sorted(expected_orders)}")
+    return OTHER_BUCKET, "no infra, simulator, tool, policy, truncation or state-tracking rule matched"
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -62,5 +90,12 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     """Frequency x Fix-Leverage matrix. One row per bucket in FAILURE_BUCKETS + [OTHER_BUCKET] with keys
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
-    # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    counts = Counter(row["bucket"] for row in rows)
+    total = len(rows)
+    priorities = []
+    for bucket in FAILURE_BUCKETS + [OTHER_BUCKET]:
+        share = round(counts[bucket] / total, 4) if total else 0.0
+        priorities.append({"bucket": bucket, "count": counts[bucket], "share": share,
+                           "leverage": leverage[bucket], "priority_score": round(share * leverage[bucket], 4)})
+    priorities.sort(key=lambda p: (-p["priority_score"], -p["count"], p["bucket"]))
+    return [{**row, "rank": rank} for rank, row in enumerate(priorities, start=1)]

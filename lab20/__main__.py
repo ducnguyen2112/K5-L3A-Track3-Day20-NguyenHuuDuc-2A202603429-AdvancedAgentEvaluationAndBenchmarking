@@ -1,11 +1,14 @@
 """python -m lab20 {preflight|audit|ofat|baseline|manifest|report|all} [--team NAME] [--force]"""
 import argparse
 import json
+import sys
 
 from . import pipeline
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(prog="python -m lab20")
     p.add_argument("step", choices=["preflight", "audit", "ofat", "baseline", "manifest", "report", "all"])
     p.add_argument("--team", default=None, help="team name written into baseline_manifest.yaml")

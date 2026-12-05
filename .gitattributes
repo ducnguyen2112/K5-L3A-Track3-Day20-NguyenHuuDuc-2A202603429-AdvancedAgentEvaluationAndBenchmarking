@@ -1,0 +1,5 @@
+# Pinned content is hashed as raw bytes; preserve the release's LF line endings.
+/benchmarks/tau2_bench_lite/** text eol=lf
+/agent_harness/** text eol=lf
+/slices/** text eol=lf
+/requirements.lock text eol=lf

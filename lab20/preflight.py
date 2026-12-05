@@ -168,8 +168,49 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    results_path = Path(out_dir) / "results.jsonl"
+    if not results_path.is_file():
+        return [f"missing pilot results: {results_path}"]
+    try:
+        records = read_jsonl(results_path)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return [f"cannot read pilot results: {exc}"]
+
+    problems = []
+    task_ids = {r["task_id"] for r in records if isinstance(r, dict) and isinstance(r.get("task_id"), str)}
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len(task_ids)}")
+
+    clean_hash = fresh_db_hash()
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            problems.append(f"record {index}: expected an object")
+            continue
+        where = (f"task_id={rec.get('task_id', '?')} trial={rec.get('trial', '?')} "
+                 f"attempt={rec.get('attempt', '?')}")
+        for field, expected_type in PILOT_REQUIRED.items():
+            if field not in rec:
+                problems.append(f"{where}: missing {field}")
+            elif not isinstance(rec[field], expected_type) or isinstance(rec[field], bool):
+                problems.append(f"{where}: wrong type for {field}")
+
+        status = rec.get("status")
+        if isinstance(status, str) and status not in {"pass", "fail", "error"}:
+            problems.append(f"{where}: invalid status {status!r}")
+        for field, keys in (("agent_tokens", ("input", "cached_input", "output")),
+                            ("sim_tokens", ("input", "output"))):
+            tokens = rec.get(field)
+            if isinstance(tokens, dict):
+                for key in keys:
+                    if type(tokens.get(key)) is not int:
+                        problems.append(f"{where}: {field}.{key} must be an int")
+
+        if isinstance(rec.get("initial_db_hash"), str) and rec["initial_db_hash"] != clean_hash:
+            problems.append(f"{where}: initial_db_hash does not match the clean database")
+        if status == "error" or rec.get("termination_reason") == "infra_error":
+            problems.append(f"{where}: environment problem (status={status}, "
+                            f"termination_reason={rec.get('termination_reason')})")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +225,20 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    longest_min = 0.0
+    streak_start = None
+    events = sorted(health_events, key=lambda event: datetime.fromisoformat(event["ts"]))
+    for event in events:
+        if event["ok"]:
+            streak_start = None
+        else:
+            timestamp = datetime.fromisoformat(event["ts"])
+            if streak_start is None:
+                streak_start = timestamp
+            longest_min = max(longest_min, (timestamp - streak_start).total_seconds() / 60.0)
+
+    if spent_usd > budget_usd:
+        return True, f"Spend ${spent_usd:.2f} exceeded the budget of ${budget_usd:.2f}."
+    if longest_min > window_min:
+        return True, f"Longest continuous simulator failure streak was {longest_min:.1f} min, exceeding {window_min:.1f} min."
+    return False, f"Longest continuous simulator failure streak was {longest_min:.1f} min; fallback is not required."
